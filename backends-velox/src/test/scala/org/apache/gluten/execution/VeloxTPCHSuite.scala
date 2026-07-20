@@ -50,6 +50,7 @@ abstract class VeloxTPCHTableSupport extends VeloxWholeStageTransformerSuite wit
       .set("spark.memory.offHeap.size", "2g")
       .set("spark.unsafe.exceptionOnMemoryLeak", "true")
       .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.execution.combineAdjacentAggregation", "false")
     // TODO Should enable this after fix the issue of native plan detail occasional disappearance
     // .set("spark.gluten.sql.injectNativePlanStringToExplain", "true")
   }
