@@ -34,6 +34,8 @@ import org.apache.spark.sql.hive.{HiveTableScanExecTransformer, HiveUtils}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SQLTestUtils
 
+import org.apache.hadoop.hive.ql.session.{SessionState => HiveSessionState}
+
 import java.io.File
 
 import scala.collection.mutable
@@ -46,6 +48,15 @@ class GlutenHiveUDFSuite extends GlutenQueryComparisonTest with SQLTestUtils {
     super.beforeAll()
 
     if (_spark == null) {
+      // A suite before us in the same JVM may have leaked its custom Hive-enabled session
+      // without stopping it. SparkSession.getOrCreate() would otherwise silently return that
+      // leaked session (and its already-fixed warehouse path) instead of building ours.
+      SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession).foreach {
+        leaked =>
+          leaked.stop()
+          SparkSession.clearActiveSession()
+          SparkSession.clearDefaultSession()
+      }
       // By default, the classic SparkSession is constructed.
       _spark = SparkSession.builder().config(sparkConf).enableHiveSupport().getOrCreate()
     }
@@ -56,7 +67,27 @@ class GlutenHiveUDFSuite extends GlutenQueryComparisonTest with SQLTestUtils {
   }
 
   override def afterAll(): Unit = {
-    super.afterAll()
+    try {
+      super.afterAll()
+      if (_spark != null) {
+        try {
+          _spark.sessionState.catalog.reset()
+        } finally {
+          _spark.stop()
+          _spark = null
+        }
+      }
+    } finally {
+      // HiveClientImpl#state reuses the calling thread's Hive SessionState if one is already
+      // attached, regardless of which SparkSession/HiveConf created it - so without detaching
+      // it here, the next custom-Hive-session suite on this thread would silently keep using
+      // this suite's HiveConf (and its per-suite metastore location) instead of building its
+      // own, even though its own SparkSession/SparkContext are fresh.
+      HiveSessionState.detachSession()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+      doThreadPostAudit()
+    }
   }
 
   override protected def spark: ClassicSparkSession = _spark.asInstanceOf[ClassicSparkSession]
@@ -86,6 +117,17 @@ class GlutenHiveUDFSuite extends GlutenQueryComparisonTest with SQLTestUtils {
     conf.set(
       StaticSQLConf.WAREHOUSE_PATH,
       conf.get(StaticSQLConf.WAREHOUSE_PATH) + "/" + getClass.getCanonicalName)
+    // Hive's embedded Derby metastore defaults to ./metastore_db, relative to the module's
+    // working directory, which every suite and every concurrent chunk JVM in the parallel test
+    // run shares. The "default" database's location is fixed in that metastore's own DBS table
+    // the first time any suite initializes it and is never re-read from a later session's
+    // StaticSQLConf.WAREHOUSE_PATH - so without a suite-specific metastore location, every
+    // later custom-Hive-session suite silently inherits whichever suite happened to initialize
+    // the shared metastore_db first (observed as LOCATION_ALREADY_EXISTS under that suite's
+    // warehouse subdirectory instead of this suite's own).
+    conf.set(
+      "spark.hadoop.javax.jdo.option.ConnectionURL",
+      s"jdbc:derby:;databaseName=target/metastore_db_${getClass.getCanonicalName};create=true")
   }
 
   protected def sparkConf: SparkConf = {
