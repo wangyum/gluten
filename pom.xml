@@ -56,13 +56,6 @@
     <developerConnection>scm:git:ssh://github.com:apache/gluten.git</developerConnection>
     <url>https://github.com/apache/gluten/tree/main</url>
   </scm>
-  <distributionManagement>
-    <repository>
-      <id>github</id>
-      <name>GitHub Packages</name>
-      <url>https://maven.pkg.github.com/wangyum/incubator-gluten</url>
-    </repository>
-  </distributionManagement>
 
   <properties>
     <java.version>1.8</java.version>
