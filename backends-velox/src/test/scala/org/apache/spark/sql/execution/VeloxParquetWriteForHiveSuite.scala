@@ -32,7 +32,6 @@ import org.apache.spark.sql.test.SQLTestUtils
 import org.apache.spark.util.Utils
 
 import org.apache.hadoop.fs.Path
-import org.apache.hadoop.hive.ql.session.{SessionState => HiveSessionState}
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 
@@ -46,44 +45,11 @@ class VeloxParquetWriteForHiveSuite extends GlutenQueryTest with SQLTestUtils wi
     super.beforeAll()
 
     if (_spark == null) {
-      // A suite before us in the same JVM may have leaked its custom Hive-enabled session
-      // without stopping it. SparkSession.getOrCreate() would otherwise silently return that
-      // leaked session (and its already-fixed warehouse path) instead of building ours.
-      SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession).foreach {
-        leaked =>
-          leaked.stop()
-          SparkSession.clearActiveSession()
-          SparkSession.clearDefaultSession()
-      }
       // By default, the classic SparkSession is constructed.
       _spark = SparkSession.builder().config(sparkConf).enableHiveSupport().getOrCreate()
     }
 
     _spark.sparkContext.setLogLevel("warn")
-  }
-
-  override def afterAll(): Unit = {
-    try {
-      super.afterAll()
-      if (_spark != null) {
-        try {
-          _spark.sessionState.catalog.reset()
-        } finally {
-          _spark.stop()
-          _spark = null
-        }
-      }
-    } finally {
-      // HiveClientImpl#state reuses the calling thread's Hive SessionState if one is already
-      // attached, regardless of which SparkSession/HiveConf created it - so without detaching
-      // it here, the next custom-Hive-session suite on this thread would silently keep using
-      // this suite's HiveConf (and its per-suite metastore location) instead of building its
-      // own, even though its own SparkSession/SparkContext are fresh.
-      HiveSessionState.detachSession()
-      SparkSession.clearActiveSession()
-      SparkSession.clearDefaultSession()
-      doThreadPostAudit()
-    }
   }
 
   override protected def spark: ClassicSparkSession = _spark.asInstanceOf[ClassicSparkSession]
@@ -113,17 +79,11 @@ class VeloxParquetWriteForHiveSuite extends GlutenQueryTest with SQLTestUtils wi
     conf.set(
       StaticSQLConf.WAREHOUSE_PATH,
       conf.get(StaticSQLConf.WAREHOUSE_PATH) + "/" + getClass.getCanonicalName)
-    // Hive's embedded Derby metastore defaults to ./metastore_db, relative to the module's
-    // working directory, which every suite and every concurrent chunk JVM in the parallel test
-    // run shares. The "default" database's location is fixed in that metastore's own DBS table
-    // the first time any suite initializes it and is never re-read from a later session's
-    // StaticSQLConf.WAREHOUSE_PATH - so without a suite-specific metastore location, every
-    // later custom-Hive-session suite silently inherits whichever suite happened to initialize
-    // the shared metastore_db first (observed as LOCATION_ALREADY_EXISTS under that suite's
-    // warehouse subdirectory instead of this suite's own).
+    // The embedded Derby metastore is shared by the JVM and keeps the default database at the
+    // warehouse of the first suite that created it, so give each suite its own.
     conf.set(
-      "spark.hadoop.javax.jdo.option.ConnectionURL",
-      s"jdbc:derby:;databaseName=target/metastore_db_${getClass.getCanonicalName};create=true")
+      "javax.jdo.option.ConnectionURL",
+      s"jdbc:derby:;databaseName=metastore_db/${getClass.getCanonicalName};create=true")
   }
 
   protected def sparkConf: SparkConf = {
@@ -283,21 +243,14 @@ class VeloxParquetWriteForHiveSuite extends GlutenQueryTest with SQLTestUtils wi
   test("test hive write dir") {
     withTempPath {
       f =>
-        // compatible with Spark3.3 and later
+        // compatible with Spark3.4 and later
         withSQLConf("spark.sql.hive.convertMetastoreInsertDir" -> "false") {
-          if (isSparkVersionGE("3.4")) {
-            checkNativeWrite(
-              s"""
-                 |INSERT OVERWRITE DIRECTORY '${f.getCanonicalPath}' STORED AS PARQUET SELECT 1 as c
-                 |""".stripMargin,
-              expectNative = false
-            )
-          } else {
-            checkNativeWrite(
-              s"""
-                 |INSERT OVERWRITE DIRECTORY '${f.getCanonicalPath}' STORED AS PARQUET SELECT 1 as c
-                 |""".stripMargin)
-          }
+          checkNativeWrite(
+            s"""
+               |INSERT OVERWRITE DIRECTORY '${f.getCanonicalPath}' STORED AS PARQUET SELECT 1 as c
+               |""".stripMargin,
+            expectNative = false
+          )
           checkAnswer(spark.read.parquet(f.getCanonicalPath), Row(1))
         }
     }
@@ -360,144 +313,99 @@ class VeloxParquetWriteForHiveSuite extends GlutenQueryTest with SQLTestUtils wi
   }
 
   test("Native writer support compatible hive bucket write with dynamic partition") {
-    if (isSparkVersionGE("3.4")) {
-      Seq("true", "false").foreach {
-        enableConvertMetastore =>
-          withSQLConf(
-            SQLConf.HIVE_BUCKET_WRITE_COMPATIBLE.key -> "true",
-            "spark.sql.hive.convertMetastoreParquet" -> enableConvertMetastore) {
-            val source = "hive_source_table"
-            val target = "hive_bucketed_table"
-            withTable(source, target) {
-              sql(s"""
-                     |CREATE TABLE IF NOT EXISTS $target (i int, j string)
-                     |PARTITIONED BY(k string)
-                     |CLUSTERED BY (i, j) SORTED BY (i) INTO 8 BUCKETS
-                     |STORED AS PARQUET
+    Seq("true", "false").foreach {
+      enableConvertMetastore =>
+        withSQLConf(
+          SQLConf.HIVE_BUCKET_WRITE_COMPATIBLE.key -> "true",
+          "spark.sql.hive.convertMetastoreParquet" -> enableConvertMetastore) {
+          val source = "hive_source_table"
+          val target = "hive_bucketed_table"
+          withTable(source, target) {
+            sql(s"""
+                   |CREATE TABLE IF NOT EXISTS $target (i int, j string)
+                   |PARTITIONED BY(k string)
+                   |CLUSTERED BY (i, j) SORTED BY (i) INTO 8 BUCKETS
+                   |STORED AS PARQUET
                """.stripMargin)
 
-              val df =
-                (0 until 50).map(i => (i % 13, i.toString, i % 5)).toDF("i", "j", "k")
-              df.write.mode(SaveMode.Overwrite).saveAsTable(source)
+            val df =
+              (0 until 50).map(i => (i % 13, i.toString, i % 5)).toDF("i", "j", "k")
+            df.write.mode(SaveMode.Overwrite).saveAsTable(source)
 
-              withSQLConf("hive.exec.dynamic.partition.mode" -> "nonstrict") {
-                checkNativeWrite(s"INSERT INTO $target SELECT * FROM $source")
-              }
+            withSQLConf("hive.exec.dynamic.partition.mode" -> "nonstrict") {
+              checkNativeWrite(s"INSERT INTO $target SELECT * FROM $source")
+            }
 
-              for (k <- 0 until 5) {
-                testBucketing(
-                  new File(tableDir(target), s"k=$k"),
-                  "parquet",
-                  8,
-                  Seq("i", "j"),
-                  Seq("i"),
-                  df,
-                  bucketIdExpression,
-                  getBucketIdFromFileName)
-              }
+            for (k <- 0 until 5) {
+              testBucketing(
+                new File(tableDir(target), s"k=$k"),
+                "parquet",
+                8,
+                Seq("i", "j"),
+                Seq("i"),
+                df,
+                bucketIdExpression,
+                getBucketIdFromFileName)
             }
           }
-      }
+        }
     }
   }
 
   test("bucket writer with non-dynamic partition") {
-    if (isSparkVersionGE("3.4")) {
-      Seq("true", "false").foreach {
-        enableConvertMetastore =>
-          withSQLConf(
-            SQLConf.HIVE_BUCKET_WRITE_COMPATIBLE.key -> "true",
-            "spark.sql.hive.convertMetastoreParquet" -> enableConvertMetastore) {
-            val source = "hive_source_table"
-            val target = "hive_bucketed_table"
-            withTable(source, target) {
-              sql(s"""
-                     |CREATE TABLE IF NOT EXISTS $target (i int, j string)
-                     |PARTITIONED BY(k string)
-                     |CLUSTERED BY (i, j) SORTED BY (i) INTO 8 BUCKETS
-                     |STORED AS PARQUET
+    Seq("true", "false").foreach {
+      enableConvertMetastore =>
+        withSQLConf(
+          SQLConf.HIVE_BUCKET_WRITE_COMPATIBLE.key -> "true",
+          "spark.sql.hive.convertMetastoreParquet" -> enableConvertMetastore) {
+          val source = "hive_source_table"
+          val target = "hive_bucketed_table"
+          withTable(source, target) {
+            sql(s"""
+                   |CREATE TABLE IF NOT EXISTS $target (i int, j string)
+                   |PARTITIONED BY(k string)
+                   |CLUSTERED BY (i, j) SORTED BY (i) INTO 8 BUCKETS
+                   |STORED AS PARQUET
                """.stripMargin)
 
-              val df =
-                (0 until 50).map(i => (i % 13, i.toString, i % 5)).toDF("i", "j", "k")
-              df.write.mode(SaveMode.Overwrite).saveAsTable(source)
+            val df =
+              (0 until 50).map(i => (i % 13, i.toString, i % 5)).toDF("i", "j", "k")
+            df.write.mode(SaveMode.Overwrite).saveAsTable(source)
 
-              // hive relation convert always use dynamic, so it will offload to native.
-              checkNativeWrite(s"INSERT INTO $target PARTITION(k='0') SELECT i, j FROM $source")
-              val files = tableDir(target)
-                .listFiles()
-                .filterNot(f => f.getName.startsWith(".") || f.getName.startsWith("_"))
-              assert(files.length == 1 && files.head.getName.contains("k=0"))
-              checkAnswer(spark.table(target).select("i", "j"), df.select("i", "j"))
-            }
+            // hive relation convert always use dynamic, so it will offload to native.
+            checkNativeWrite(s"INSERT INTO $target PARTITION(k='0') SELECT i, j FROM $source")
+            val files = tableDir(target)
+              .listFiles()
+              .filterNot(f => f.getName.startsWith(".") || f.getName.startsWith("_"))
+            assert(files.length == 1 && files.head.getName.contains("k=0"))
+            checkAnswer(spark.table(target).select("i", "j"), df.select("i", "j"))
           }
-      }
+        }
     }
   }
 
   test("bucket writer with non-partition table") {
-    if (isSparkVersionGE("3.4")) {
-      Seq("true", "false").foreach {
-        enableConvertMetastore =>
-          withSQLConf(
-            SQLConf.HIVE_BUCKET_WRITE_COMPATIBLE.key -> "true",
-            "spark.sql.hive.convertMetastoreParquet" -> enableConvertMetastore) {
-            val source = "hive_source_table"
-            val target = "hive_bucketed_table"
-            withTable(source, target) {
-              sql(s"""
-                     |CREATE TABLE IF NOT EXISTS $target (i int, j string)
-                     |CLUSTERED BY (i, j) SORTED BY (i) INTO 8 BUCKETS
-                     |STORED AS PARQUET
+    Seq("true", "false").foreach {
+      enableConvertMetastore =>
+        withSQLConf(
+          SQLConf.HIVE_BUCKET_WRITE_COMPATIBLE.key -> "true",
+          "spark.sql.hive.convertMetastoreParquet" -> enableConvertMetastore) {
+          val source = "hive_source_table"
+          val target = "hive_bucketed_table"
+          withTable(source, target) {
+            sql(s"""
+                   |CREATE TABLE IF NOT EXISTS $target (i int, j string)
+                   |CLUSTERED BY (i, j) SORTED BY (i) INTO 8 BUCKETS
+                   |STORED AS PARQUET
                """.stripMargin)
 
-              val df =
-                (0 until 50).map(i => (i % 13, i.toString)).toDF("i", "j")
-              df.write.mode(SaveMode.Overwrite).saveAsTable(source)
+            val df =
+              (0 until 50).map(i => (i % 13, i.toString)).toDF("i", "j")
+            df.write.mode(SaveMode.Overwrite).saveAsTable(source)
 
-              checkNativeWrite(s"INSERT INTO $target SELECT i, j FROM $source")
+            checkNativeWrite(s"INSERT INTO $target SELECT i, j FROM $source")
 
-              checkAnswer(spark.table(target), df)
-            }
-          }
-      }
-    }
-  }
-
-  testWithMaxSparkVersion(
-    "Native writer should keep the same compression codec if `hive.exec.compress.output` is true",
-    "3.3") {
-    Seq(false, true).foreach {
-      enableNativeWrite =>
-        withSQLConf(GlutenConfig.NATIVE_WRITER_ENABLED.key -> enableNativeWrite.toString) {
-          withTable("t") {
-            withSQLConf(
-              "spark.sql.hive.convertMetastoreParquet" -> "false",
-              "spark.sql.parquet.compression.codec" -> "gzip") {
-              spark.sql("SET hive.exec.compress.output=true")
-              spark.sql("SET parquet.compression=gzip")
-              spark.sql(
-                "SET mapred.output.compression.codec=org.apache.hadoop.io.compress.SnappyCodec")
-              checkNativeWrite(
-                "CREATE TABLE t STORED AS PARQUET TBLPROPERTIES ('parquet.compression'='zstd') " +
-                  "AS SELECT 1 as c",
-                expectNative = enableNativeWrite)
-              val tableDir = new Path(s"${conf.getConf(StaticSQLConf.WAREHOUSE_PATH)}/t")
-              val configuration = spark.sessionState.newHadoopConf()
-              val files = tableDir
-                .getFileSystem(configuration)
-                .listStatus(tableDir)
-                .filterNot(_.getPath.getName.startsWith("\\."))
-              assert(files.nonEmpty)
-              val in = HadoopInputFile.fromStatus(files.head, spark.sessionState.newHadoopConf())
-              Utils.tryWithResource(ParquetFileReader.open(in)) {
-                reader =>
-                  val compression =
-                    reader.getFooter.getBlocks.get(0).getColumns.get(0).getCodec.toString
-                  // native writer and vanilla spark hive writer should be consistent
-                  assert("zstd".equalsIgnoreCase(compression))
-              }
-            }
+            checkAnswer(spark.table(target), df)
           }
         }
     }

@@ -157,22 +157,3 @@ abstract class BatchScanExecShim(
     }
   }
 }
-
-abstract class ArrowBatchScanExecShim(original: BatchScanExec)
-// SPJ params (commonPartitionValues, reducers, applyPartialClustering,
-// replicatePartitions) are intentionally omitted: in spark35, GroupPartitionsExec
-// (SPARK-55535) handles SPJ coalescing, so these params are not used.
-  extends BatchScanExecShim(
-    original.output,
-    original.scan,
-    original.runtimeFilters,
-    original.keyGroupedPartitioning,
-    original.ordering,
-    original.table
-  ) {
-  override def scan: Scan = original.scan
-
-  override def ordering: Option[Seq[SortOrder]] = original.ordering
-
-  override def output: Seq[Attribute] = original.output
-}

@@ -656,7 +656,6 @@ class VeloxTestSettings extends BackendTestSettings {
     .exclude("SPARK-36120: Support cache/uncache table with TimestampNTZ type")
   enableSuite[GlutenFileSourceCharVarcharTestSuite]
     .exclude("length check for input string values: nested in array")
-    .exclude("length check for input string values: nested in array")
     .exclude("length check for input string values: nested in map key")
     .exclude("length check for input string values: nested in map value")
     .exclude("length check for input string values: nested in both map key and value")
