@@ -65,6 +65,7 @@ abstract class VeloxAggregateFunctionsSuite
       .set("spark.unsafe.exceptionOnMemoryLeak", "true")
       .set("spark.sql.autoBroadcastJoinThreshold", "-1")
       .set("spark.sql.sources.useV1SourceList", "avro")
+      .set("spark.sql.execution.combineAdjacentAggregation", "false")
       .set(GlutenConfig.MERGE_TWO_PHASES_ENABLED.key, "false")
   }
 
